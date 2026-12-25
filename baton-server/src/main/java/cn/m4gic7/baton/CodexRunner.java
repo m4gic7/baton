@@ -21,7 +21,7 @@ import java.util.concurrent.locks.ReentrantLock;
 /**
  * Codex App Server 的同步执行适配器。
  * <p>进程按需启动并在多轮调用间复用；每次 {@link #run(RunRequest)} 仍会等待本轮结束后才返回。
- * 同一个 Runner 通过 {@code slot} 串行读写单条 stdio 连接，避免 JSON-RPC 响应和事件被不同调用串线。
+ * 每条连接有独立的 stdout 读取线程，{@code slot} 保证同一时刻只有一个调用消费响应和事件。
  * </p>
  */
 public final class CodexRunner implements Runner {
@@ -31,7 +31,7 @@ public final class CodexRunner implements Runner {
     private final Duration timeout;
     /** JSON-RPC 帧的序列化与解析器。 */
     private final ObjectMapper mapper;
-    /** 同一连接只有一个协议读写者；锁也让后续请求等待当前轮次完成。 */
+    /** 只串行业务操作，读取线程无需获取该锁。 */
     private final ReentrantLock slot = new ReentrantLock();
     /** 当前复用的子进程连接；连接异常或超时后会丢弃，下一次调用再创建。 */
     private CodexAppServer server;
@@ -208,7 +208,12 @@ public final class CodexRunner implements Runner {
         if (closed) {
             throw new IOException("CodexRunner is closed");
         }
-        if (server == null || !server.isAlive()) {
+        if (server != null && !server.isAlive()) {
+            // 进程退出时读取线程仍可能在等待队列腾出空间。
+            server.abort();
+            server = null;
+        }
+        if (server == null) {
             List<String> args = new ArrayList<>(command);
             args.addAll(List.of("app-server", "--listen", "stdio://"));
             Process process = new ProcessBuilder(args).redirectError(ProcessBuilder.Redirect.INHERIT).start();

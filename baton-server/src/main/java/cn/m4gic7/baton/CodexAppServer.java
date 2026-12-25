@@ -2,33 +2,19 @@ package cn.m4gic7.baton;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
-import java.io.BufferedReader;
-import java.io.BufferedWriter;
-import java.io.EOFException;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.Deque;
-import java.util.Iterator;
-import java.util.concurrent.TimeUnit;
 
 /**
  * Codex App Server 子进程的一条双向 stdio JSON-RPC 连接。
- * <p>stdin（{@code input}）用于向子进程发送请求，stdout（{@code output}）用于读取响应与通知；
- * 本类不自行加锁，调用方必须保证同一时刻只有一个读写协议的操作。</p>
+ * <p>每个连接由独立线程持续读取。调用方仍需串行操作会话状态并消费协议帧。</p>
  */
 final class CodexAppServer implements AutoCloseable {
-    /** 承载 App Server 的本地子进程。 */
-    private final Process process;
-    /** JSON-RPC 帧的编码与解码工具。 */
+    private final CodexRpcDispatcher dispatcher;
     private final ObjectMapper mapper;
-    /** 写入子进程 stdin；变量名 input 以客户端视角表示发往服务端的输入。 */
-    private final BufferedWriter input;
-    /** 读取子进程 stdout，其中混合承载 RPC 响应和服务端通知。 */
-    private final BufferedReader output;
     /** turn/start 响应返回前先到达的本轮通知，暂存后供 awaitReply 按序消费。 */
     private final Deque<JsonNode> earlyEvents = new ArrayDeque<>();
     /** JSON-RPC 请求 ID；单连接内递增，用于将响应与请求一一匹配。 */
@@ -40,15 +26,13 @@ final class CodexAppServer implements AutoCloseable {
 
     /** 使用 UTF-8 管道包装刚启动的 App Server 进程。 */
     CodexAppServer(Process process, ObjectMapper mapper) {
-        this.process = process;
         this.mapper = mapper;
-        this.input = process.outputWriter(StandardCharsets.UTF_8);
-        this.output = process.inputReader(StandardCharsets.UTF_8);
+        this.dispatcher = new CodexRpcDispatcher(process, mapper);
     }
 
-    /** 判断子进程是否仍存活，供 Runner 决定是否复用连接。 */
+    /** 判断进程和读取线程是否仍可用，供 Runner 决定是否复用连接。 */
     boolean isAlive() {
-        return process.isAlive();
+        return dispatcher.isAlive();
     }
 
     /** 每个新连接只握手一次；服务端确认 initialize 后，客户端再发送 initialized 通知。 */
@@ -59,7 +43,7 @@ final class CodexAppServer implements AutoCloseable {
         ObjectNode params = mapper.createObjectNode();
         params.putObject("clientInfo").put("name", "baton").put("title", "Baton").put("version", "1.0");
         request("initialize", params);
-        write(mapper.createObjectNode().put("method", "initialized"));
+        dispatcher.write(mapper.createObjectNode().put("method", "initialized"));
         initialized = true;
     }
 
@@ -102,9 +86,9 @@ final class CodexAppServer implements AutoCloseable {
         long id = ++nextId;
         ObjectNode request = mapper.createObjectNode().put("id", id).put("method", method);
         request.set("params", params);
-        write(request);
+        dispatcher.write(request);
         while (true) {
-            JsonNode frame = read();
+            JsonNode frame = dispatcher.read();
             // 通知与响应共用 stdout；turn/start 回执前也可能已有本轮输出。
             if (frame.has("method")) {
                 if (method.equals("turn/start") && isTurnEvent(frame)) {
@@ -127,13 +111,13 @@ final class CodexAppServer implements AutoCloseable {
         }
     }
 
-    /** 优先返回握手等待期间缓存的事件，否则持续读取直到遇到轮次相关通知。 */
+    /** 优先返回 turn/start 回执前缓存的事件，否则持续读取直到遇到轮次相关通知。 */
     JsonNode nextTurnEvent() throws IOException {
         if (!earlyEvents.isEmpty()) {
             return earlyEvents.removeFirst();
         }
         while (true) {
-            JsonNode frame = read();
+            JsonNode frame = dispatcher.read();
             if (isTurnEvent(frame)) {
                 return frame;
             }
@@ -152,75 +136,12 @@ final class CodexAppServer implements AutoCloseable {
         return false;
     }
 
-    /**
-     * 读取并解析下一帧。App Server 也可能反向请求客户端能力；当前没有审批交互界面，
-     * 因而明确返回“不支持的方法”，避免请求悬挂或被意外放行。
-     */
-    private JsonNode read() throws IOException {
-        while (true) {
-            String line = output.readLine();
-            if (line == null) {
-                throw new EOFException("Codex app-server closed stdout before completing the request");
-            }
-            if (line.isBlank()) {
-                continue;
-            }
-            JsonNode frame = mapper.readTree(line);
-            if (frame == null || !frame.isObject()) {
-                throw new IOException("Invalid Codex app-server frame");
-            }
-            if (frame.has("method") && frame.hasNonNull("id")) {
-                // 服务端也能发请求。当前没有交互审批 UI，明确拒绝而不是放行或等到超时。
-                ObjectNode reply = mapper.createObjectNode();
-                reply.set("id", frame.get("id"));
-                reply.putObject("error").put("code", -32601).put("message", "Unsupported client request");
-                write(reply);
-                continue;
-            }
-            return frame;
-        }
-    }
-
-    /** 将单个紧凑 JSON 对象写成一行并立即 flush，符合 stdio JSON-RPC 的帧边界。 */
-    private void write(ObjectNode frame) throws IOException {
-        input.write(mapper.writer().without(SerializationFeature.INDENT_OUTPUT).writeValueAsString(frame));
-        input.write('\n');
-        input.flush();
-    }
-
-    /** 不等待正在读写管道的线程释放锁；先终止进程，让阻塞 I/O 退出。 */
     void abort() {
-        try (var descendants = process.descendants()) {
-            Iterator<ProcessHandle> iterator = descendants.iterator();
-            while (iterator.hasNext()) {
-                iterator.next().destroyForcibly();
-            }
-        }
-        process.destroyForcibly();
+        dispatcher.abort();
     }
 
-    /**
-     * 尝试通过关闭 stdin 向子进程发送 EOF 并等待正常退出；超过宽限时间则强制回收进程树。
-     * 本方法可在 Runner 取消正在等待的轮次时被调用，此时也会尽快释放管道阻塞。
-     */
     @Override
     public void close() {
-        try {
-            input.close(); // 正常退出用 EOF，不再发送新的 turn。
-            if (!process.waitFor(2, TimeUnit.SECONDS)) {
-                abort();
-            }
-        } catch (IOException e) {
-            abort();
-        } catch (InterruptedException e) {
-            abort();
-            Thread.currentThread().interrupt();
-        } finally {
-            try {
-                output.close();
-            } catch (IOException ignored) {
-                // 退出时对端可能已经关闭管道。
-            }
-        }
+        dispatcher.close();
     }
 }

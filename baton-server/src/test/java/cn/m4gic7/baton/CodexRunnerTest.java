@@ -1,5 +1,6 @@
 package cn.m4gic7.baton;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
@@ -28,9 +29,7 @@ class CodexRunnerTest {
     private final ObjectMapper json = new ObjectMapper();
 
     private CodexRunner runner(int seconds) {
-        String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
-        return new CodexRunner(List.of(java, "-cp", System.getProperty("java.class.path"),
-                FakeAppServer.class.getName(), cwd.resolve("requests.jsonl").toString()), Duration.ofSeconds(seconds), json);
+        return new CodexRunner(FakeAppServer.command(cwd), Duration.ofSeconds(seconds), json);
     }
 
     private List<JsonNode> requests() throws IOException {
@@ -77,6 +76,19 @@ class CodexRunnerTest {
         assertEquals("high", turn.path("effort").asText());
     }
 
+    @Test
+    void ignoresPreviousTurnReplyAndCompletionBeforeNextStartResponse() throws Exception {
+        try (CodexRunner runner = runner(10)) {
+            RunnerReply first = runner.run(new RunRequest(cwd, "first", null));
+            assertEquals("answer: first", first.getText());
+
+            RunnerReply second = runner.run(new RunRequest(cwd, "late-previous-turn", first.getSessionId()));
+            assertEquals(first.getSessionId(), second.getSessionId());
+            assertEquals("from completed items", second.getText());
+        }
+        assertEquals(List.of("initialize", "initialized", "thread/start", "turn/start", "turn/start"), methods());
+    }
+
     /** 验证模型目录分页仍使用同一连接，且游标能正确带入下一页。 */
     @Test
     void queriesPaginatedCatalogAndResumesWithoutRestartingServer() throws Exception {
@@ -92,17 +104,37 @@ class CodexRunnerTest {
 
     /** 错误或超时后不重放可能已被执行的轮次，下一次显式调用可建立新连接恢复。 */
     @ParameterizedTest
-    @CsvSource({"rpc-error,bad parameter", "exit,closed stdout", "failed,failed", "interrupted,interrupted", "wait,timed out"})
+    @CsvSource({
+            "rpc-error,bad parameter",
+            "wrong-response-id,unexpected response ID",
+            "missing-result,missing result",
+            "missing-turn-id,returned no ID",
+            "exit,closed stdout",
+            "failed,failed",
+            "interrupted,interrupted",
+            "wait,timed out"
+    })
     void failedTurnNeverReplaysAndNextCallCanRecover(String input, String expected) throws Exception {
+        IOException error = assertFailureAndRecovery(input);
+        assertTrue(error.getMessage().contains(expected), error::getMessage);
+    }
+
+    @Test
+    void malformedJsonDiscardsConnectionWithoutReplayingTurn() throws Exception {
+        assertInstanceOf(JsonProcessingException.class, assertFailureAndRecovery("malformed-json"));
+    }
+
+    private IOException assertFailureAndRecovery(String input) throws Exception {
+        IOException error;
         try (CodexRunner runner = runner(input.equals("wait") ? 3 : 10)) {
-            IOException error = assertThrows(IOException.class, () -> runner.run(new RunRequest(cwd, input, "saved")));
-            assertTrue(error.getMessage().contains(expected), error::getMessage);
+            error = assertThrows(IOException.class, () -> runner.run(new RunRequest(cwd, input, "saved")));
             assertEquals("answer: again", runner.run(new RunRequest(cwd, "again", "saved")).getText());
         }
         var attempt = List.of("initialize", "initialized", "thread/resume", "turn/start");
         List<String> expectedCalls = new ArrayList<>(attempt);
         expectedCalls.addAll(attempt);
         assertEquals(expectedCalls, methods());
+        return error;
     }
 
     /** 服务端反向审批请求必须被明确拒绝；完成通知也可作为最终文本的兜底来源。 */

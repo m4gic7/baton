@@ -32,8 +32,10 @@ mvn spring-boot:run              # 启动本机服务；启动本身不会拉起
 | [Main](baton-server/src/main/java/cn/m4gic7/baton/Main.java) | Spring 入口、健康检查、注册和销毁 `CodexRunner` |
 | [Runner](baton-server/src/main/java/cn/m4gic7/baton/Runner.java) | 统一单轮调用、查询模型和关闭资源的接口 |
 | [CodexRunner](baton-server/src/main/java/cn/m4gic7/baton/CodexRunner.java) | 管理连接生命周期，创建/恢复线程，发起轮次，解析最终答复和模型目录 |
-| [CodexAppServer](baton-server/src/main/java/cn/m4gic7/baton/CodexAppServer.java) | stdio 握手、请求 ID、通知分流、进程退出 |
+| [CodexAppServer](baton-server/src/main/java/cn/m4gic7/baton/CodexAppServer.java) | 协议握手、请求 ID、响应匹配和通知分流 |
+| [CodexRpcDispatcher](baton-server/src/main/java/cn/m4gic7/baton/CodexRpcDispatcher.java) | 独立读取 stdout、按帧串行写入 stdin、拒绝未支持的反向请求和清理连接 |
 | [CodexRunnerTest](baton-server/src/test/java/cn/m4gic7/baton/CodexRunnerTest.java) | 通过模拟 App Server 子进程验证协议、进程复用及故障处理 |
+| [CodexRpcDispatcherTest](baton-server/src/test/java/cn/m4gic7/baton/CodexRpcDispatcherTest.java) | 验证空闲时的反向请求、并发写入、断连前消息交付和读取线程回收 |
 | [baton-dashboard](baton-dashboard/) | React + TypeScript + Vite 初始化工程，尚未接入后端 |
 
 `Runner.run()` 等待的是**本轮结束**，不是 CLI 进程退出。直接创建 Runner 时用 `try-with-resources` 管理生命周期；从 Spring 注入时由容器统一关闭，不要每次调用后关闭共享 Bean。
@@ -50,7 +52,7 @@ try (Runner runner = new CodexRunner("codex", Duration.ofMinutes(2), new ObjectM
 ### 已确定的协议与边界
 
 - **唯一执行路径是 `codex app-server --listen stdio://`。** 不保留一次性执行适配器，不在故障时回退到 `codex exec`。模型目录也走同一连接的 `model/list`，支持分页、过滤隐藏模型、读取推理等级。
-- 每个 Runner 按需启动一个进程，握手为 `initialize` → `initialized`。一个实例串行处理请求；不同成员并发由后续运行时负责。
+- 每个 Runner 按需启动一个进程，握手为 `initialize` → `initialized`。每条连接由一个常驻虚拟线程读取 stdout，业务请求和反向回复按完整 JSON 帧串行写入 stdin。一个 Runner 仍串行处理业务请求。
 - `sessionId` 是 Codex 返回的原生 `threadId`。不传 ID 意味着新建 `thread/start`；传入当前 ID 直接开始下一轮；切换会话先 `thread/unsubscribe`，恢复历史用 `thread/resume`。会话历史由 Codex 管理，Baton 目前不另建数据库。
 - `turn/start` 的响应只表示已受理。按 `threadId` 和 `turnId` 匹配通知，从 `item/completed` 读取助手答复，核对 `turn/completed` 的状态后才返回。当前对外返回最终文本，尚未向前端转发增量事件。
 - 工作区以只读模式运行，审批策略为 `never`，不自动批准服务端交互请求。Spring 和 Demo 的单次调用超时为 2 分钟。失败、超时或调用被中断时丢弃异常连接，下一次显式请求按需重建。**不自动重发**可能已经执行过的任务。
@@ -116,6 +118,7 @@ Agent 是协作者身份，CLI 是执行工具，Session 承载上下文，PID �
 - [x] 修复旧 Runner 的编译和续聊问题，移除一次性执行路径。
 - [x] 接入 Codex App Server：握手、原生线程创建与恢复、多轮复用、只读执行、模型目录。
 - [x] 超时、异常断连、关闭清理及离线协议回归测试。
+- [x] 每条连接独立读取 stdout，按完整帧串行写入 stdin。验证空闲反向请求、并发写入、断连前消息交付和读取线程回收。
 - [ ] 提取 `AgentSession` 与能力声明；支持异步发起轮次、事件订阅和增量文本。
 - [ ] 增加 `turn/interrupt`、`turn/steer` 和安全的空闲回收机制。
 
