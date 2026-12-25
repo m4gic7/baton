@@ -27,9 +27,9 @@
 - [x] **1.3 匹配请求和响应。** `CodexRpcDispatcher` 在发送前按请求 ID 注册 `CompletableFuture`，按 ID 匹配乱序响应。发送失败、取消、超时或断线时清理等待项。已结束请求的迟到响应不会串到新请求。
 - [x] **1.4 分发事件。** 移除连接级统一消息队列，直接分发 RPC 响应、通知和服务端请求。`CodexTurn` 按 `threadId + turnId` 匹配事件，最多缓存 256 条早于回执到达的相关事件。通过 `run(request, onDelta)` 按序回调文本增量，单独确认最终答复。控制台 Demo 已接入。
 - [x] **1.4.1 整理执行器分层。** `runner` 定义调用接口，`runner.model` 保存通用数据对象，`runner.codex` 实现 Codex 适配器。轮次由 `CodexAppServer` 登记和释放，`CodexRpcDispatcher` 处理 RPC，`CodexStdio` 管理管道和进程。
-- [ ] **1.5 接通中断。** 让 `turn/interrupt` 直接使用当前连接，无需等待整轮锁。工具处理、数据库写入和订阅回调移出读取线程。继续拒绝未注册的反向请求。
+- [x] **1.5 接通中断。** `Runner.interrupt()` 和控制台 `/stop` 可在生成期间登记停止请求。每轮使用独立信号，启动回执到达后按会话和轮次 ID 发送一次 `turn/interrupt`，无需等待整轮锁。匹配的 `turn/completed` 确认主动停止后，调用方可从 `TurnInterruptedException` 取得会话 ID，复用原进程续聊。增量回调在业务线程执行，未注册的反向请求仍由分发器拒绝。后续工具处理和数据库写入应在读取线程之外执行。
 
-**验收**　1.4.1 完成后的 34 个离线用例须持续通过。模拟长轮次时能看到增量，回调等待期间仍能处理反向请求。无论中断回执和完成通知谁先到，都只依据匹配的 `turn/completed` 确认终态。进程退出或调用中断后无残留等待项，未确认的请求不会自动重发。
+**验收**　保留原有 34 个离线用例，并通过 [CodexInterruptTest](baton-server/src/test/java/cn/m4gic7/baton/runner/codex/CodexInterruptTest.java) 和 [CodexTurnTest](baton-server/src/test/java/cn/m4gic7/baton/runner/codex/CodexTurnTest.java) 验证启动期间停止、重复停止、回执乱序、断线、超时和原会话续聊。模拟长轮次时能看到增量，回调等待期间仍能处理反向请求。无论中断回执和完成通知谁先到，都只依据匹配的 `turn/completed` 确认终态。进程退出或调用中断后无残留等待项，未确认的请求不会自动重发。
 
 ## 第 2 步 · 让两个 Agent 独立运行
 

@@ -2,7 +2,7 @@
 
 Baton 是一个面向本地开发的多 CLI Agent 协作引擎。目标是让不同厂商的 Agent 能在同一个项目里分工、发消息、交接任务，并在收到结果时继续工作。编排思路参考 Orca；Baton 先做运行时，不重做桌面 IDE。
 
-**当前进度为 Phase 1，已接入 Codex App Server。** Java 和控制台 Demo 支持多轮对话、实时接收助手文本增量和获取最终答复。还没有多成员聊天室、任务编排或聊天 HTTP 接口。
+**当前进度为 Phase 1，已接入 Codex App Server。** Java 和控制台 Demo 支持多轮对话、实时输出、主动停止当前轮次和原会话续聊。还没有多成员聊天室、任务编排或聊天 HTTP 接口。
 
 ## 快速开始
 
@@ -22,8 +22,9 @@ mvn spring-boot:run              # 启动本机服务；启动本身不会拉起
 
 1. 输入「记住代号 蓝桥-37，只回复收到」，记录输出中的会话 ID。
 2. 输入「刚才的代号是什么？」。检查回复与 ID，第二轮应沿用原会话。
-3. 输入 `/new`，下一条普通消息会建立新会话，不重启 App Server。
-4. 输入 `/resume <原会话ID>`，再发一条消息以恢复之前的会话。输入 `/exit` 关闭 Demo 和子进程。
+3. 发送一个需要较长时间回答的问题，在生成期间输入 `/stop` 并回车。看到“本轮已停止”后继续提问，检查前后会话 ID 是否一致。若回答先完成，仍会显示完整答复。
+4. 输入 `/new`，下一条普通消息会建立新会话，不重启 App Server。
+5. 输入 `/resume <原会话ID>`，再发一条消息以恢复之前的会话。输入 `/exit` 关闭 Demo 和子进程。
 
 ### 代码入口
 
@@ -34,6 +35,7 @@ mvn spring-boot:run              # 启动本机服务；启动本身不会拉起
 | 要了解的行为 | 从这里开始 |
 | --- | --- |
 | 谁负责校验、串行调度、总超时和连接复用 | [CodexRunner.run / execute](baton-server/src/main/java/cn/m4gic7/baton/runner/codex/CodexRunner.java) |
+| 如何在生成过程中停止当前轮次 | [CodexRunner.interrupt](baton-server/src/main/java/cn/m4gic7/baton/runner/codex/CodexRunner.java) → [CodexTurn.enableInterrupt](baton-server/src/main/java/cn/m4gic7/baton/runner/codex/CodexTurn.java) → [CodexAppServer.interrupt](baton-server/src/main/java/cn/m4gic7/baton/runner/codex/CodexAppServer.java) |
 | 如何握手、续聊、发起轮次和查询模型目录 | [CodexAppServer.attach / runTurn](baton-server/src/main/java/cn/m4gic7/baton/runner/codex/CodexAppServer.java) |
 | 怎样过滤旧通知、交付增量并确认最终答复 | [CodexTurn.accept / awaitReply](baton-server/src/main/java/cn/m4gic7/baton/runner/codex/CodexTurn.java) |
 | 如何匹配响应、分发通知和拒绝未支持的反向请求 | [CodexRpcDispatcher.requestAsync / onLine](baton-server/src/main/java/cn/m4gic7/baton/runner/codex/CodexRpcDispatcher.java) |
@@ -70,6 +72,25 @@ class Example {
 
 回调在本轮的业务线程上执行，耗时计入整轮超时。请及时返回，避免在回调里同步等待同一个 Runner 的其他操作。控制台 Demo 已使用该接口，HTTP 和 SSE 留到控制台接入阶段。
 
+### 停止本轮并继续原会话
+
+在其他线程或增量回调中调用同一个 `runner.interrupt()`。它绕过普通任务的串行锁，首次登记停止请求时返回 `true`。当前没有对话、轮次已结束或已请求停止时返回 `false`。停止只针对当前轮次，排队中的下一轮不受影响。
+
+调用 `run` 的线程负责取得最终结果。服务端确认主动中断时会抛出 [TurnInterruptedException](baton-server/src/main/java/cn/m4gic7/baton/runner/TurnInterruptedException.java)，其中包含可继续使用的会话 ID。它继承自 `IOException`，请在通用异常处理之前捕获。
+
+```java
+try {
+    RunnerReply reply = runner.run(request, System.out::print);
+    sessionId = reply.getSessionId();
+} catch (TurnInterruptedException stopped) {
+    sessionId = stopped.getSessionId();
+}
+```
+
+- 启动响应尚未到达时，执行器先记下停止请求。拿到轮次 ID 后，使用当前连接发送一次 `turn/interrupt`，同时指定 `threadId` 和 `turnId`。
+- 中断回执只确认请求已受理。只有对应的 `turn/completed` 才能确认轮次终态。若自然完成则保留答复，若明确中断则保留连接和会话。回执迟到不会拖住下一轮。
+- 中断请求被拒绝时继续等待实际结果。断线或超时会按失败处理，不自动重发。已进入用户回调的代码仍需自行返回。
+
 ### 已确定的协议与边界
 
 - **唯一执行路径是 `codex app-server --listen stdio://`。** 不保留一次性执行适配器，不在故障时回退到 `codex exec`。模型目录也走同一连接的 `model/list`，支持分页、过滤隐藏模型、读取推理等级。
@@ -78,7 +99,7 @@ class Example {
 - `sessionId` 是 Codex 返回的原生 `threadId`。不传 ID 意味着新建 `thread/start`；传入当前 ID 直接开始下一轮；切换会话先 `thread/unsubscribe`，恢复历史用 `thread/resume`。会话历史由 Codex 管理，Baton 目前不另建数据库。
 - `turn/start` 的响应只表示已受理。按 `threadId` 和 `turnId` 匹配通知，从 `item/completed` 读取助手答复，排除 `commentary`。核对 `turn/completed` 的状态，必要时从 `turn.items` 提取最终答复。
 - 为防止消息无限积压，每轮最多暂存 256 条早于启动回执到达的相关事件。仅在订阅增量时，另可暂存 1024 条待回调的文本。超过上限会报告错误并关闭连接。回调抛出异常也会结束本次调用。
-- 工作区以只读模式运行，审批策略为 `never`，不自动批准服务端交互请求。Spring 和 Demo 的单次调用超时为 2 分钟。失败、超时或调用被中断时丢弃异常连接，下一次显式请求按需重建。**不自动重发**可能已经执行过的任务。
+- 工作区以只读模式运行，审批策略为 `never`，不自动批准服务端交互请求。Spring 和 Demo 的单次调用超时为 2 分钟。服务端确认主动中断后可复用原连接。失败、超时或 Java 调用线程被中断时丢弃异常连接，下一次显式请求按需重建。**不自动重发**可能已经执行过的任务。
 
 ### 验证命令
 
@@ -86,6 +107,7 @@ class Example {
 
 ```bash
 mvn test                                            # 模拟子进程，无模型推理
+mvn -Dtest=CodexInterruptTest test                  # 单独验证中断、回执乱序和续聊
 mvn -Dtest=CodexRunnerIT#readsCodexModelCatalog test   # 本机 Codex，验证握手和模型目录
 mvn -Dtest=CodexRunnerIT#readsTemporaryRepository test # 真实推理三轮，需要 Git 和登录账号
 ```
@@ -145,7 +167,8 @@ Agent 是协作者身份，CLI 是执行工具，Session 承载上下文，PID �
 - [x] 按请求 ID 匹配乱序响应，清理超时、取消和断线后的等待项。
 - [x] 按会话和轮次分发通知，支持 Java 文本增量回调和控制台实时输出。
 - [ ] 提取 `AgentSession` 与能力声明，支持异步发起轮次和通用事件订阅。
-- [ ] 增加 `turn/interrupt`、`turn/steer` 和安全的空闲回收机制。
+- [x] 通过 `turn/interrupt` 主动停止本轮，确认结果后继续原会话。控制台支持 `/stop`。
+- [ ] 增加 `turn/steer` 和安全的空闲回收机制。
 
 **验收**：同一常驻进程连续对话 10 轮；重启可恢复会话；长任务能看到增量、追加指令或中断，不把上一轮结果交给下一轮。
 

@@ -1,5 +1,6 @@
 package cn.m4gic7.baton.runner.codex;
 
+import cn.m4gic7.baton.runner.TurnInterruptedException;
 import cn.m4gic7.baton.runner.model.RunnerReply;
 import com.fasterxml.jackson.databind.JsonNode;
 
@@ -10,6 +11,7 @@ import java.util.Deque;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 /**
  * 管理一次提问到收到最终答复的全过程。{@link CodexAppServer} 每发起一轮对话就创建一个实例。
@@ -37,6 +39,8 @@ final class CodexTurn {
     private final ArrayBlockingQueue<String> deltas;
     /** 由 {@code turn/start} 响应中的 {@code result.turn.id} 确定，收到响应前为 {@code null}。 */
     private String turnId;
+    /** 发送线程登记主动中断，读取线程据此区分主动停止和意外中断。 */
+    private volatile boolean interruptSent;
     /** 最近一次从 {@code item/completed} 中取得的完整助手答复，流式片段不会拼接到这里。 */
     private String text = "";
 
@@ -78,6 +82,27 @@ final class CodexTurn {
         while (!early.isEmpty()) {
             apply(early.removeFirst());
         }
+    }
+
+    /**
+     * 启动响应已确认轮次 ID 后才允许发送中断。信号提前到达时也只执行一次。
+     * 发送过程放到独立虚拟线程上，避免调用方和 stdout 读取线程等待管道写入。
+     *
+     * @param signal 本轮的停止信号，首次调用 Runner.interrupt() 时完成
+     * @param send 按本轮 ID 发送中断，返回独立的 RPC 回执
+     */
+    void enableInterrupt(CompletableFuture<Void> signal, Function<String, CompletableFuture<JsonNode>> send) {
+        // 本轮已结束时拒绝迟到的停止请求，即使业务线程仍在执行最后一个文本回调。
+        result.whenComplete((reply, error) -> signal.cancel(false));
+        signal.thenRunAsync(() -> {
+            if (result.isDone()) {
+                return;
+            }
+            interruptSent = true;
+            var response = send.apply(turnId);
+            // 完成通知可能先到。取消对中断回执的等待，分发器随即删除对应的 pending 记录。
+            result.whenComplete((reply, error) -> response.cancel(false));
+        }, Thread::startVirtualThread);
     }
 
     /**
@@ -173,6 +198,11 @@ final class CodexTurn {
      */
     private void complete(JsonNode turn) {
         String status = turn.path("status").asText();
+        // 只有当前轮次的完成通知明确给出 interrupted，才能确认用户的停止请求已生效。
+        if ("interrupted".equals(status) && interruptSent) {
+            fail(new TurnInterruptedException(threadId));
+            return;
+        }
         if (!"completed".equals(status)) {
             fail(new IOException("Codex turn " + status + ": " + turn.at("/error/message").asText("no details")));
             return;
@@ -227,6 +257,7 @@ final class CodexTurn {
      * 未订阅增量时直接等待轮次结果。
      *
      * @return 包含会话 ID 和完整助手答复的本轮结果
+     * @throws TurnInterruptedException 服务端确认主动停止了当前轮次
      * @throws IOException 轮次失败、等待被中断或回调抛出运行时异常
      */
     RunnerReply awaitReply() throws IOException {

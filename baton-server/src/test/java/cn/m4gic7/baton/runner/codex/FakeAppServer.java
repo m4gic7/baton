@@ -23,10 +23,17 @@ public class FakeAppServer {
     private final List<JsonNode> held = new ArrayList<>();
     private int threadCount;
     private CompletedTurn previous;
+    /** 测试长轮次时保持 stdin 可读，直到收到针对同一会话和轮次的中断请求。 */
+    private InterruptTarget target;
+    /** 模拟完成通知先到、中断回执在下一轮才返回。 */
+    private Integer lateInterruptId;
     private boolean stopped;
 
     /** 只保留上一轮的标识和答复，用于模拟迟到通知。 */
     private record CompletedTurn(String threadId, String turnId, String answer) {}
+
+    /** 保存长轮次的标识及需要模拟的回执顺序。 */
+    private record InterruptTarget(String threadId, String turnId, String scenario) {}
 
     /** 每个测试子进程独立维护输入、会话编号和历史答复。 */
     private FakeAppServer(Path log, BufferedReader reader) {
@@ -73,6 +80,7 @@ public class FakeAppServer {
             case "thread/resume" -> respond(id, Map.of("thread", Map.of("id", params.path("threadId").asText())));
             case "model/list" -> modelPage(id, params);
             case "turn/start" -> startTurn(id, params.path("threadId").asText(), params.at("/input/0/text").asText());
+            case "turn/interrupt" -> interruptTurn(id, params);
             case "test/echo" -> respond(id, params);
             case "test/hold" -> held.add(request);
             case "test/release" -> release(id, params);
@@ -109,6 +117,10 @@ public class FakeAppServer {
     /** 用提示词选定本轮的测试场景，每个场景自行决定回执和通知的顺序。 */
     private void startTurn(int id, String thread, String text) throws Exception {
         String turn = "turn-" + id;
+        if (lateInterruptId != null) {
+            respond(lateInterruptId, Map.of());
+            lateInterruptId = null;
+        }
         if (sendProtocolError(text, id, turn)) {
             return;
         }
@@ -119,6 +131,15 @@ public class FakeAppServer {
                 stopped = true;
             }
             case "stream" -> stream(thread, turn, id);
+            case "interrupt-before-start", "interrupt-ack-first", "interrupt-notice-first",
+                    "interrupt-completed", "interrupt-failed", "interrupt-exit", "interrupt-no-notice" -> {
+                target = new InterruptTarget(thread, turn, text);
+                if ("interrupt-before-start".equals(text)) {
+                    waitForMarker("allow-start");
+                }
+                started(id, turn);
+                delta(thread, turn, "正在生成");
+            }
             case "early-finish" -> {
                 delta(thread, turn, "early");
                 message(thread, turn, "complete answer", "final_answer");
@@ -147,6 +168,56 @@ public class FakeAppServer {
                 completeWithItems(id, thread, turn);
             }
             default -> normalTurn(id, thread, turn, text);
+        }
+    }
+
+    /** 核对中断目标，故意混入无关通知，并根据场景调整回执和终态的到达顺序。 */
+    private void interruptTurn(int id, JsonNode params) throws Exception {
+        InterruptTarget current = target;
+        target = null;
+        if (current == null || !current.threadId().equals(params.path("threadId").textValue())
+                || !current.turnId().equals(params.path("turnId").textValue())) {
+            throw new IllegalStateException("Unexpected interrupt target or duplicate interrupt");
+        }
+        String thread = current.threadId();
+        String turn = current.turnId();
+        String scenario = current.scenario();
+        if ("interrupt-exit".equals(scenario)) {
+            stopped = true;
+            return;
+        }
+        if ("interrupt-notice-first".equals(scenario)) {
+            lateInterruptId = id;
+        } else {
+            respond(id, Map.of());
+        }
+        if ("interrupt-no-notice".equals(scenario)) {
+            return;
+        }
+        if ("interrupt-ack-first".equals(scenario)) {
+            completed("other", turn);
+            completed(thread, "older");
+            // 回调阻塞时仍要能处理反向请求，收到拒绝后才让测试放行本轮的完成通知。
+            expectApprovalRefusal("interrupt-approval");
+            Files.createFile(log.resolveSibling("ack-read"));
+            waitForMarker("allow-completion");
+        }
+        String status = switch (scenario) {
+            case "interrupt-completed" -> "completed";
+            case "interrupt-failed" -> "failed";
+            default -> "interrupted";
+        };
+        if ("completed".equals(status)) {
+            message(thread, turn, "完整答复", "final_answer");
+        }
+        event("turn/completed", Map.of("threadId", thread, "turn", Map.of("id", turn, "status", status)));
+        delta(thread, turn, "迟到的文本");
+    }
+
+    /** 由测试显式放行指定消息，避免依赖线程调度或固定延迟来控制先后顺序。 */
+    private void waitForMarker(String name) throws InterruptedException {
+        while (!Files.exists(log.resolveSibling(name))) {
+            Thread.sleep(10);
         }
     }
 
@@ -208,9 +279,7 @@ public class FakeAppServer {
         delta(thread, turn, "第一段");
         started(id, turn);
         // 回调开始后才请求审批。若回调阻塞 stdout 读取，双方都无法继续。
-        while (!Files.exists(log.resolveSibling("callback-ready"))) {
-            Thread.sleep(10);
-        }
+        waitForMarker("callback-ready");
         expectApprovalRefusal("stream-approval");
         event("test/refusalReceived", Map.of());
         delta(thread, "previous", "late");

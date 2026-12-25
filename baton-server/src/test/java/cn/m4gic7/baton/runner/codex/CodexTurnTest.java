@@ -8,6 +8,9 @@ import org.junit.jupiter.api.Timeout;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -15,6 +18,38 @@ import static org.junit.jupiter.api.Assertions.*;
 @Timeout(5)
 class CodexTurnTest {
     private final ObjectMapper mapper = new ObjectMapper();
+
+    /** 服务端已发出最终结果时立即释放未返回的中断回执，迟到的回执不能改写结果。 */
+    @Test
+    void completionCancelsOnlyTheOutstandingInterruptReceipt() throws Exception {
+        var turn = new CodexTurn("thread", null);
+        var signal = new CompletableFuture<Void>();
+        var receipt = new CompletableFuture<JsonNode>();
+        var sentTo = new CompletableFuture<String>();
+        turn.started("current");
+        turn.enableInterrupt(signal, id -> {
+            sentTo.complete(id);
+            return receipt;
+        });
+        assertTrue(signal.complete(null));
+        assertEquals("current", sentTo.get(2, TimeUnit.SECONDS));
+        turn.accept(completed());
+        assertEquals("answer", turn.awaitReply().getText());
+        assertThrows(CancellationException.class, () -> receipt.get(2, TimeUnit.SECONDS));
+        assertFalse(receipt.complete(mapper.createObjectNode()));
+    }
+
+    /** 当完成通知早于启动响应时，即使业务线程还没取走结果也不能再发中断。 */
+    @Test
+    void earlyCompletionDisarmsTheStopSignal() throws Exception {
+        var turn = new CodexTurn("thread", null);
+        var signal = new CompletableFuture<Void>();
+        turn.accept(completed());
+        turn.started("current");
+        turn.enableInterrupt(signal, id -> fail("不应向已结束的轮次发送中断"));
+        assertFalse(signal.complete(null));
+        assertEquals("answer", turn.awaitReply().getText());
+    }
 
     /** 填满文本缓冲区，验证超限时报错，预留的结束信号仍能让消费者退出。 */
     @Test

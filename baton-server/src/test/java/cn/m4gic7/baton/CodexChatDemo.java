@@ -1,6 +1,7 @@
 package cn.m4gic7.baton;
 
 import cn.m4gic7.baton.runner.Runner;
+import cn.m4gic7.baton.runner.TurnInterruptedException;
 import cn.m4gic7.baton.runner.codex.CodexRunner;
 import cn.m4gic7.baton.runner.model.RunRequest;
 import cn.m4gic7.baton.runner.model.RunnerReply;
@@ -10,6 +11,8 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.file.Path;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
 
 /**
  * 可在 IDEA 中直接运行的命令行对话示例：复用一个 App Server 进程，展示新建、继续和恢复会话。
@@ -24,16 +27,23 @@ public class CodexChatDemo {
         }
     }
 
-    /** 读取用户输入并处理新建、恢复和退出指令。收到文本片段就立即打印，只有流式输出缺少最终答复时才补打。 */
-    private static void chat(Runner runner, Path repository) throws IOException, InterruptedException {
-        BufferedReader input = new BufferedReader(new InputStreamReader(System.in));
+    /**
+     * 按输入顺序处理普通消息。停止指令由输入线程直接交给执行器，避免排在正在生成的答复后面。
+     *
+     * @param runner 本次控制台会话复用的执行器
+     * @param repository 只读工作目录
+     * @throws InterruptedException 等待输入或执行对话时主线程被中断
+     */
+    private static void chat(Runner runner, Path repository) throws InterruptedException {
+        var messages = new LinkedBlockingQueue<String>();
         String sessionId = null;
-        System.out.println("只读目录：" + repository + "。回车发送，/new 新对话，/resume <id> 恢复，/exit 退出。");
+        System.out.println("只读目录：" + repository + "。回车发送，/stop 停止本轮，/new 新对话，/resume <id> 恢复，/exit 退出。");
+        Thread.ofPlatform().daemon().name("baton-console-input").start(() -> readInput(runner, messages));
         while (true) {
             System.out.print("你：");
             System.out.flush();
-            String message = input.readLine();
-            if (message == null || "/exit".equals(message.trim())) {
+            String message = messages.take();
+            if ("/exit".equals(message.trim())) {
                 return;
             }
             if (message.isBlank()) {
@@ -52,10 +62,42 @@ public class CodexChatDemo {
             try {
                 sessionId = send(runner, new RunRequest(repository, message, sessionId));
                 System.out.println("会话 ID：" + sessionId);
+            } catch (TurnInterruptedException stopped) {
+                // 即使第一轮就被停止，仍然能用服务端返回的会话 ID 继续提问。
+                sessionId = stopped.getSessionId();
+                System.out.println();
+                System.out.println("本轮已停止，可以继续提问。会话 ID：" + sessionId);
             } catch (IOException error) {
                 System.out.println();
                 System.err.println("调用失败：" + error.getMessage());
             }
+        }
+    }
+
+    /**
+     * 持续读取标准输入，立即处理 /stop。输入结束或读取失败时唤醒等待下一条消息的主线程。
+     *
+     * @param runner 当前执行器，收到停止指令时只登记请求，最终状态由主线程展示
+     * @param messages 普通消息和会话命令的队列
+     */
+    private static void readInput(Runner runner, BlockingQueue<String> messages) {
+        var input = new BufferedReader(new InputStreamReader(System.in));
+        try {
+            String line;
+            while ((line = input.readLine()) != null) {
+                if ("/exit".equals(line.trim())) {
+                    break;
+                }
+                if ("/stop".equals(line.trim())) {
+                    System.out.println(runner.interrupt() ? "已请求停止，等待本轮结束。" : "没有可停止的轮次，或已请求停止。");
+                } else {
+                    messages.add(line);
+                }
+            }
+        } catch (IOException error) {
+            System.err.println("读取输入失败：" + error.getMessage());
+        } finally {
+            messages.add("/exit");
         }
     }
 

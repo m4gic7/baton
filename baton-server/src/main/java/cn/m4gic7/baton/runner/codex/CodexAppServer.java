@@ -13,8 +13,11 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 /**
  * 管理一条 Codex App Server 连接。{@link CodexRunner} 在业务线程上依次执行初始化、
@@ -24,6 +27,8 @@ import java.util.function.Consumer;
  * {@code threadId}，各自有独立的 {@code turnId}。每次 RPC 的顶层 {@code id} 只用来匹配请求和响应。
  */
 final class CodexAppServer implements AutoCloseable {
+    /** 中断请求被拒绝时保留诊断信息，原轮次仍可能正常完成。 */
+    private static final Logger LOG = Logger.getLogger(CodexAppServer.class.getName());
     /** 负责发送请求、按请求 ID 匹配响应，并将通知和断线原因回传给本类。 */
     private final CodexRpcDispatcher rpc;
     /** 用于构造握手、会话、对话和模型查询所需的 JSON 参数。 */
@@ -76,10 +81,12 @@ final class CodexAppServer implements AutoCloseable {
      * @param request 本轮的提示词、可选会话 ID、模型和推理等级等配置
      * @param cwd 执行器已校验并解析出的工作目录真实路径
      * @param onDelta 在业务线程上接收文本片段的回调，传 {@code null} 时只等待最终答复
+     * @param interruptSignal 执行器为本轮单独创建的停止信号，可能在启动响应返回前就已触发
      * @return 包含会话 ID 和最终答复的结果，下轮可传回此会话 ID 继续对话
      * @throws IOException 已有轮次在执行、会话绑定或启动失败、等待中断、连接断开、轮次或回调执行失败
      */
-    RunnerReply runTurn(RunRequest request, String cwd, Consumer<String> onDelta) throws IOException {
+    RunnerReply runTurn(RunRequest request, String cwd, Consumer<String> onDelta,
+                        CompletableFuture<Void> interruptSignal) throws IOException {
         String threadId = attach(request, cwd);
         var turn = new CodexTurn(threadId, onDelta);
         // 仅在没有活动轮次时登记。先登记再发送，即使通知比启动响应先到，CodexTurn 也能暂存它。
@@ -93,12 +100,32 @@ final class CodexAppServer implements AutoCloseable {
                     result -> turn.started(requiredId(result.path("turn"), "turn/start")));
             // 第一次等待只确认启动请求成功，收到响应时 Codex 可能还在生成回答。
             CodexRpcDispatcher.await(started);
+            // 绑定本轮的两个 ID。启动期间已点击停止时也会执行，绝不重新查询当前活动轮次。
+            turn.enableInterrupt(interruptSignal, turnId -> interrupt(threadId, turnId));
             // 第二次等待期间，业务线程按顺序调用 onDelta，直到本轮有最终结果或失败。
             return turn.awaitReply();
         } finally {
             // 成功和异常退出都清理登记。只有引用仍指向本轮时才清空，避免误删其他轮次。
             activeTurn.compareAndSet(turn, null);
         }
+    }
+
+    /**
+     * 在原连接上异步请求中断。RPC 回执只表示请求已受理，轮次结果仍由匹配的完成通知决定。
+     *
+     * @param threadId 目标会话 ID
+     * @param turnId 目标轮次 ID
+     * @return 中断请求的回执，若完成通知先到则可取消本地等待
+     */
+    private CompletableFuture<JsonNode> interrupt(String threadId, String turnId) {
+        ObjectNode params = mapper.createObjectNode().put("threadId", threadId).put("turnId", turnId);
+        var response = rpc.requestAsync("turn/interrupt", params, timeout);
+        response.whenCompleteAsync((value, error) -> {
+            if (error != null && !response.isCancelled() && rpc.isAlive()) {
+                LOG.log(Level.WARNING, "中断请求失败，仍等待本轮的最终状态。{0}", error.getMessage());
+            }
+        }, Thread::startVirtualThread);
+        return response;
     }
 
     /**
