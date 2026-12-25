@@ -1,4 +1,4 @@
-package cn.m4gic7.baton;
+package cn.m4gic7.baton.runner.model;
 
 import lombok.Data;
 
@@ -18,10 +18,12 @@ public class RunRequest {
     /** 可选推理等级，例如 low、medium 或 high；具体取值由模型目录决定。 */
     private final String effort;
 
+    /** 在指定目录启动或继续会话，沿用 Codex 的模型及推理等级配置。 */
     public RunRequest(Path cwd, String prompt, String sessionId) {
         this(cwd, prompt, sessionId, null, null);
     }
 
+    /** 提交一轮任务，可单独指定模型和推理等级。 */
     public RunRequest(Path cwd, String prompt, String sessionId, String model, String effort) {
         this.cwd = cwd;
         this.prompt = prompt;

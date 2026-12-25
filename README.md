@@ -2,11 +2,11 @@
 
 Baton 是一个面向本地开发的多 CLI Agent 协作引擎。目标是让不同厂商的 Agent 能在同一个项目里分工、发消息、交接任务，并在收到结果时继续工作。编排思路参考 Orca；Baton 先做运行时，不重做桌面 IDE。
 
-**当前进度：Phase 1，已接入 Codex App Server。** 现在可以用 Java 或控制台 Demo 与 Codex 多轮对话。还没有多成员聊天室、任务编排或聊天 HTTP 接口。下文将可运行功能与后续设计分开，开发时请同步更新验收项。
+**当前进度为 Phase 1，已接入 Codex App Server。** Java 和控制台 Demo 支持多轮对话、实时接收助手文本增量和获取最终答复。还没有多成员聊天室、任务编排或聊天 HTTP 接口。
 
 ## 快速开始
 
-后端使用 Java 21、Maven 3.9 和 Spring Boot。运行真实对话还需要本机安装并登录支持 `app-server` 的 Codex CLI。开发时核对的版本为 `codex-cli 0.146.0`。默认从 `PATH` 查找 `codex`；如果 IDE 找不到它，可以将 `BATON_CODEX_BIN` 设为可执行文件的绝对路径，不要带额外参数。
+后端使用 Java 21、Maven 3.9 和 Spring Boot。运行真实对话还需要本机安装并登录支持 `app-server` 的 Codex CLI。本机已用 `codex-cli 0.180.0` 验证握手、模型目录和流式消息。默认从 `PATH` 查找 `codex`；如果 IDE 找不到它，可以将 `BATON_CODEX_BIN` 设为可执行文件的绝对路径，不要带额外参数。
 
 ```bash
 cd baton-server
@@ -27,39 +27,62 @@ mvn spring-boot:run              # 启动本机服务；启动本身不会拉起
 
 ### 代码入口
 
-| 位置 | 当前职责 |
-| --- | --- |
-| [Main](baton-server/src/main/java/cn/m4gic7/baton/Main.java) | Spring 入口、健康检查、注册和销毁 `CodexRunner` |
-| [Runner](baton-server/src/main/java/cn/m4gic7/baton/Runner.java) | 统一单轮调用、查询模型和关闭资源的接口 |
-| [CodexRunner](baton-server/src/main/java/cn/m4gic7/baton/CodexRunner.java) | 管理连接生命周期，创建/恢复线程，发起轮次，解析最终答复和模型目录 |
-| [CodexAppServer](baton-server/src/main/java/cn/m4gic7/baton/CodexAppServer.java) | 协议握手、请求 ID、响应匹配和通知分流 |
-| [CodexRpcDispatcher](baton-server/src/main/java/cn/m4gic7/baton/CodexRpcDispatcher.java) | 独立读取 stdout、按帧串行写入 stdin、拒绝未支持的反向请求和清理连接 |
-| [CodexRunnerTest](baton-server/src/test/java/cn/m4gic7/baton/CodexRunnerTest.java) | 通过模拟 App Server 子进程验证协议、进程复用及故障处理 |
-| [CodexRpcDispatcherTest](baton-server/src/test/java/cn/m4gic7/baton/CodexRpcDispatcherTest.java) | 验证空闲时的反向请求、并发写入、断连前消息交付和读取线程回收 |
-| [baton-dashboard](baton-dashboard/) | React + TypeScript + Vite 初始化工程，尚未接入后端 |
+[Main](baton-server/src/main/java/cn/m4gic7/baton/Main.java) 和 [CodexChatDemo](baton-server/src/test/java/cn/m4gic7/baton/CodexChatDemo.java) 分别启动 Spring 服务和命令行对话。两者使用相同的 Codex 配置。
 
-`Runner.run()` 等待的是**本轮结束**，不是 CLI 进程退出。直接创建 Runner 时用 `try-with-resources` 管理生命周期；从 Spring 注入时由容器统一关闭，不要每次调用后关闭共享 Bean。
+代码按职责分包。业务调用方使用 [runner/Runner](baton-server/src/main/java/cn/m4gic7/baton/runner/Runner.java) 和 [runner/model](baton-server/src/main/java/cn/m4gic7/baton/runner/model/) 中的请求、答复和模型对象。与 Codex 协议有关的代码集中在 `runner/codex`。
+
+| 要了解的行为 | 从这里开始 |
+| --- | --- |
+| 谁负责校验、串行调度、总超时和连接复用 | [CodexRunner.run / execute](baton-server/src/main/java/cn/m4gic7/baton/runner/codex/CodexRunner.java) |
+| 如何握手、续聊、发起轮次和查询模型目录 | [CodexAppServer.attach / runTurn](baton-server/src/main/java/cn/m4gic7/baton/runner/codex/CodexAppServer.java) |
+| 怎样过滤旧通知、交付增量并确认最终答复 | [CodexTurn.accept / awaitReply](baton-server/src/main/java/cn/m4gic7/baton/runner/codex/CodexTurn.java) |
+| 如何匹配响应、分发通知和拒绝未支持的反向请求 | [CodexRpcDispatcher.requestAsync / onLine](baton-server/src/main/java/cn/m4gic7/baton/runner/codex/CodexRpcDispatcher.java) |
+| 子进程何时启动、如何读写和退出 | [CodexStdio.launch / readLoop / close](baton-server/src/main/java/cn/m4gic7/baton/runner/codex/CodexStdio.java) |
+
+同一会话连续提问两次，通常复用同一个进程、连接和会话 ID。每次提问都会新建一个 `CodexTurn`。读取线程先绑定启动回执中的轮次 ID，再读取下一条通知。业务线程负责执行文本回调。
+
+### Java 调用示例
+
+直接创建 Runner 时用 `try-with-resources` 管理生命周期。从 Spring 注入时由容器统一关闭，避免单次调用关闭共享 Bean。
 
 ```java
-try (Runner runner = new CodexRunner("codex", Duration.ofMinutes(2), new ObjectMapper())) {
-    Path cwd = Path.of(".");
-    RunnerReply first = runner.run(new RunRequest(cwd, "概括当前项目", null));
-    RunnerReply next = runner.run(new RunRequest(cwd, "列出刚才提到的入口文件", first.getSessionId()));
-    System.out.println(next.getText());
+import cn.m4gic7.baton.runner.Runner;
+import cn.m4gic7.baton.runner.codex.CodexRunner;
+import cn.m4gic7.baton.runner.model.RunRequest;
+import cn.m4gic7.baton.runner.model.RunnerReply;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.nio.file.Path;
+
+class Example {
+    public static void main(String[] args) throws Exception {
+        try (Runner runner = CodexRunner.fromEnvironment(new ObjectMapper())) {
+            Path cwd = Path.of(".");
+            RunnerReply first = runner.run(new RunRequest(cwd, "概括当前项目", null));
+            RunRequest next = new RunRequest(cwd, "列出刚才提到的入口文件", first.getSessionId());
+            RunnerReply reply = runner.run(next, System.out::print);
+            String finalAnswer = reply.getText();
+        }
+    }
 }
 ```
+
+只需要最终答复时调用 `run(request)`。传入 `Consumer<String>` 时，`run(request, onDelta)` 会按顺序交付本轮的 `item/agentMessage/delta`。增量可能包含过程说明，部分服务端只发送完整答复。保存结果请使用 `RunnerReply.getText()`。两种调用都等到本轮结束才返回。
+
+回调在本轮的业务线程上执行，耗时计入整轮超时。请及时返回，避免在回调里同步等待同一个 Runner 的其他操作。控制台 Demo 已使用该接口，HTTP 和 SSE 留到控制台接入阶段。
 
 ### 已确定的协议与边界
 
 - **唯一执行路径是 `codex app-server --listen stdio://`。** 不保留一次性执行适配器，不在故障时回退到 `codex exec`。模型目录也走同一连接的 `model/list`，支持分页、过滤隐藏模型、读取推理等级。
-- 每个 Runner 按需启动一个进程，握手为 `initialize` → `initialized`。每条连接由一个常驻虚拟线程读取 stdout，业务请求和反向回复按完整 JSON 帧串行写入 stdin。一个 Runner 仍串行处理业务请求。
+- 每个 Runner 按需启动一个进程，握手为 `initialize` → `initialized`。每条连接由一个常驻虚拟线程读取 stdout，业务请求和反向回复按完整 JSON 帧串行写入 stdin。
+- 同一连接允许多个 RPC 同时等待回执，响应按请求 ID 完成对应的 `CompletableFuture`。已超时或取消的请求即使迟到也不会交给新请求。未分配过的响应 ID 会触发协议错误。单个 Runner 的普通对话和目录查询仍串行执行。
 - `sessionId` 是 Codex 返回的原生 `threadId`。不传 ID 意味着新建 `thread/start`；传入当前 ID 直接开始下一轮；切换会话先 `thread/unsubscribe`，恢复历史用 `thread/resume`。会话历史由 Codex 管理，Baton 目前不另建数据库。
-- `turn/start` 的响应只表示已受理。按 `threadId` 和 `turnId` 匹配通知，从 `item/completed` 读取助手答复，核对 `turn/completed` 的状态后才返回。当前对外返回最终文本，尚未向前端转发增量事件。
+- `turn/start` 的响应只表示已受理。按 `threadId` 和 `turnId` 匹配通知，从 `item/completed` 读取助手答复，排除 `commentary`。核对 `turn/completed` 的状态，必要时从 `turn.items` 提取最终答复。
+- 为防止消息无限积压，每轮最多暂存 256 条早于启动回执到达的相关事件。仅在订阅增量时，另可暂存 1024 条待回调的文本。超过上限会报告错误并关闭连接。回调抛出异常也会结束本次调用。
 - 工作区以只读模式运行，审批策略为 `never`，不自动批准服务端交互请求。Spring 和 Demo 的单次调用超时为 2 分钟。失败、超时或调用被中断时丢弃异常连接，下一次显式请求按需重建。**不自动重发**可能已经执行过的任务。
 
 ### 验证命令
 
-以下在 `baton-server/` 执行。手动集成测试与默认测试分开，避免意外消耗模型额度。
+以下在 `baton-server/` 执行。默认离线测试覆盖 [会话与生命周期](baton-server/src/test/java/cn/m4gic7/baton/runner/codex/CodexRunnerTest.java)、[RPC 与管道](baton-server/src/test/java/cn/m4gic7/baton/runner/codex/CodexRpcDispatcherTest.java) 和 [单轮事件](baton-server/src/test/java/cn/m4gic7/baton/runner/codex/CodexTurnTest.java)。手动集成测试与默认测试分开，避免意外消耗模型额度。
 
 ```bash
 mvn test                                            # 模拟子进程，无模型推理
@@ -119,7 +142,9 @@ Agent 是协作者身份，CLI 是执行工具，Session 承载上下文，PID �
 - [x] 接入 Codex App Server：握手、原生线程创建与恢复、多轮复用、只读执行、模型目录。
 - [x] 超时、异常断连、关闭清理及离线协议回归测试。
 - [x] 每条连接独立读取 stdout，按完整帧串行写入 stdin。验证空闲反向请求、并发写入、断连前消息交付和读取线程回收。
-- [ ] 提取 `AgentSession` 与能力声明；支持异步发起轮次、事件订阅和增量文本。
+- [x] 按请求 ID 匹配乱序响应，清理超时、取消和断线后的等待项。
+- [x] 按会话和轮次分发通知，支持 Java 文本增量回调和控制台实时输出。
+- [ ] 提取 `AgentSession` 与能力声明，支持异步发起轮次和通用事件订阅。
 - [ ] 增加 `turn/interrupt`、`turn/steer` 和安全的空闲回收机制。
 
 **验收**：同一常驻进程连续对话 10 轮；重启可恢复会话；长任务能看到增量、追加指令或中断，不把上一轮结果交给下一轮。

@@ -20,21 +20,22 @@
 
 **v0.1 · PR 1**　让长任务执行期间也能接收增量输出和中断请求。
 
-从 [CodexAppServer.read / request](https://github.com/m4gic7/baton/blob/f558d98/baton-server/src/main/java/cn/m4gic7/baton/CodexAppServer.java#L97-L189) 和 [CodexRunner.execute](https://github.com/m4gic7/baton/blob/f558d98/baton-server/src/main/java/cn/m4gic7/baton/CodexRunner.java#L226-L261) 开始。这个 PR 只改协议层，暂时不改 Spring 装配。
+当前执行入口为 [CodexRunner.execute](baton-server/src/main/java/cn/m4gic7/baton/runner/codex/CodexRunner.java)，会话和轮次由 [CodexAppServer](baton-server/src/main/java/cn/m4gic7/baton/runner/codex/CodexAppServer.java) 管理。各层职责见 [README 代码入口](README.md#代码入口)。
 
 - [x] **1.1 补充协议异常和迟到消息测试。** 在 `FakeAppServer.java` 和 `CodexRunnerTest.java` 中验证第二轮回执前到达的第一轮文本和完成通知不会串入新一轮，两轮复用同一进程和会话。另覆盖 JSON 损坏、响应 ID 不匹配、缺少 `result` 和缺少轮次 ID，确认失败后不自动重发，下一次显式调用可以恢复。
 - [x] **1.2 建立独立的消息读取线程。** 新增 `CodexRpcDispatcher`。每条连接由一个虚拟线程持续读取 stdout，写入 stdin 时按完整帧串行。新增 4 个离线测试，覆盖空闲时拒绝反向请求、并发写入、断连前消息交付和队列满时中止并回收读取线程。
-- [ ] **1.3 匹配请求和响应。** 发送前按请求 ID 注册 `CompletableFuture`。响应乱序时分别完成对应请求，发送失败、超时或断线时清理等待项。
-- [ ] **1.4 分发事件。** 分开处理 RPC 响应、通知和服务端请求。按 `threadId + turnId` 匹配轮次，有限缓存早于回执到达的事件。单独发布文本增量，保留最终答复过滤。
+- [x] **1.3 匹配请求和响应。** `CodexRpcDispatcher` 在发送前按请求 ID 注册 `CompletableFuture`，按 ID 匹配乱序响应。发送失败、取消、超时或断线时清理等待项。已结束请求的迟到响应不会串到新请求。
+- [x] **1.4 分发事件。** 移除连接级统一消息队列，直接分发 RPC 响应、通知和服务端请求。`CodexTurn` 按 `threadId + turnId` 匹配事件，最多缓存 256 条早于回执到达的相关事件。通过 `run(request, onDelta)` 按序回调文本增量，单独确认最终答复。控制台 Demo 已接入。
+- [x] **1.4.1 整理执行器分层。** `runner` 定义调用接口，`runner.model` 保存通用数据对象，`runner.codex` 实现 Codex 适配器。轮次由 `CodexAppServer` 登记和释放，`CodexRpcDispatcher` 处理 RPC，`CodexStdio` 管理管道和进程。
 - [ ] **1.5 接通中断。** 让 `turn/interrupt` 直接使用当前连接，无需等待整轮锁。工具处理、数据库写入和订阅回调移出读取线程。继续拒绝未注册的反向请求。
 
-**验收**　1.2 完成后的 19 个离线用例须持续通过。模拟长轮次时能看到增量。无论中断回执和完成通知谁先到，都只依据匹配的 `turn/completed` 确认终态。进程退出或调用中断后无残留等待项，未确认的请求不会自动重发。
+**验收**　1.4.1 完成后的 34 个离线用例须持续通过。模拟长轮次时能看到增量，回调等待期间仍能处理反向请求。无论中断回执和完成通知谁先到，都只依据匹配的 `turn/completed` 确认终态。进程退出或调用中断后无残留等待项，未确认的请求不会自动重发。
 
 ## 第 2 步 · 让两个 Agent 独立运行
 
 **v0.1 · PR 2**　同一成员按顺序处理请求，两个成员可以同时工作。
 
-调整 [Main.codexRunner](https://github.com/m4gic7/baton/blob/f558d98/baton-server/src/main/java/cn/m4gic7/baton/Main.java#L23-L28)、`Runner` 和 `CodexRunner`，新增 `RunnerFactory`、`AgentSession` 和 `AgentRuntime`。
+调整 [Main.codexRunner](baton-server/src/main/java/cn/m4gic7/baton/Main.java)、`Runner` 和 `CodexRunner`，新增 `RunnerFactory`、`AgentSession` 和 `AgentRuntime`。
 
 - [ ] **2.1 按成员创建 Runner。** 用工厂替换 Spring 共享单例。成员首次执行时创建 Runner，关闭成员仅回收其自身资源，应用退出时统一关闭。
 - [ ] **2.2 分开管理三种 ID。** 用 `agentId` 标识成员、`sessionId` 标识 Baton 会话、`nativeThreadId` 标识 Codex 会话。旧 `RunnerReply.sessionId` 继续表示原生 ID，由适配层转换。
@@ -61,7 +62,7 @@
 
 **v0.1 · PR 4**　用户只输入一次，A 主动询问 B，收到回复后自动继续原会话。
 
-调整 `CodexAppServer.initializeOnce / attach` 与 `CodexRunner.awaitReply`，新增 `BatonToolHandler`、`AgentPromptBuilder` 和 `BatonCollaborationDemo`。
+调整 `CodexAppServer.initializeOnce / attach` 与 `CodexTurn.awaitReply`，新增 `BatonToolHandler`、`AgentPromptBuilder` 和 `BatonCollaborationDemo`。
 
 - [ ] **4.1 注册协作工具。** 仅在协作模式开启 `experimentalApi`，为新线程注册 `baton_send(to, body)` 和 `baton_reply(messageId, body)`。普通聊天保持原有配置。
 - [ ] **4.2 注入协作说明。** 在提示词中写明可联系的成员、提问后何时结束本轮、收到答复后何时停止。

@@ -1,4 +1,4 @@
-package cn.m4gic7.baton;
+package cn.m4gic7.baton.runner.model;
 
 import lombok.Data;
 
@@ -13,10 +13,4 @@ public class RunnerModel {
     private final String label;
     /** 该模型支持的推理等级标识符列表。 */
     private final List<String> efforts;
-
-    public RunnerModel(String id, String label, List<String> efforts) {
-        this.id = id;
-        this.label = label;
-        this.efforts = efforts;
-    }
 }

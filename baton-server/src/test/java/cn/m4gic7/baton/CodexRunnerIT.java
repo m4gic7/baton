@@ -1,12 +1,16 @@
 package cn.m4gic7.baton;
 
+import cn.m4gic7.baton.runner.Runner;
+import cn.m4gic7.baton.runner.codex.CodexRunner;
+import cn.m4gic7.baton.runner.model.RunRequest;
+import cn.m4gic7.baton.runner.model.RunnerModelCatalog;
+import cn.m4gic7.baton.runner.model.RunnerReply;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.time.Duration;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -16,11 +20,12 @@ import static org.junit.jupiter.api.Assertions.*;
  * 对话测试需要已登录 Codex，并会发送真实请求；普通离线单测请使用 CodexRunnerTest。
  */
 class CodexRunnerIT {
+    /** 使用与 Spring 入口相同的本机 Codex 配置。 */
     private CodexRunner runner() {
-        return new CodexRunner(System.getenv().getOrDefault("BATON_CODEX_BIN", "codex"),
-                Duration.ofMinutes(2), new ObjectMapper());
+        return CodexRunner.fromEnvironment(new ObjectMapper());
     }
 
+    /** 在临时仓库验证真实推理、进程内续聊和重启后恢复会话。 */
     @Test
     void readsTemporaryRepository(@TempDir Path repository) throws Exception {
         Process git = new ProcessBuilder("git", "init", "--quiet")
@@ -43,6 +48,7 @@ class CodexRunnerIT {
         }
     }
 
+    /** 文件删除后只能依靠原会话历史找回文件名。 */
     private static void assertRemembersFilename(Runner runner, Path cwd, String sessionId, String filename)
             throws Exception {
         RunnerReply reply = runner.run(new RunRequest(cwd, "不要使用工具。重复你第一轮答复中的文件名。", sessionId));
@@ -50,6 +56,7 @@ class CodexRunnerIT {
         assertTrue(reply.getText().contains(filename), reply::getText);
     }
 
+    /** 仅验证真实 CLI 的握手和模型目录，不发起模型推理。 */
     @Test
     void readsCodexModelCatalog() throws Exception {
         try (CodexRunner runner = runner()) {

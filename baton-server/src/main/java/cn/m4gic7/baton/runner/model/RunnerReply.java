@@ -1,4 +1,4 @@
-package cn.m4gic7.baton;
+package cn.m4gic7.baton.runner.model;
 
 import lombok.Data;
 
@@ -9,9 +9,4 @@ public class RunnerReply {
     private final String sessionId;
     /** 本轮助手最终答复文本，不包含中间 commentary。 */
     private final String text;
-
-    public RunnerReply(String sessionId, String text) {
-        this.sessionId = sessionId;
-        this.text = text;
-    }
 }

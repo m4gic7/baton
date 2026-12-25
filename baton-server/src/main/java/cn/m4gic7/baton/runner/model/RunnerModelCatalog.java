@@ -1,4 +1,4 @@
-package cn.m4gic7.baton;
+package cn.m4gic7.baton.runner.model;
 
 import lombok.Data;
 
@@ -11,9 +11,4 @@ public class RunnerModelCatalog {
     private final List<RunnerModel> models;
     /** 目录查询错误说明；查询成功时为 null。 */
     private final String error;
-
-    public RunnerModelCatalog(List<RunnerModel> models, String error) {
-        this.models = models;
-        this.error = error;
-    }
 }
